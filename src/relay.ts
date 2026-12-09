@@ -6,8 +6,9 @@
  * - Inventory: an inert MCP endpoint lists pi's tools so native recognizes them; calls to it are
  *   denied, because only pi executes tools.
  * - Privacy: native's account-email context reminder is removed from the admitted body.
- * - Caching: the admitted body gains one history cache breakpoint (`prepareBody`); a 5m breakpoint
- *   also shortens native's later markers. Otherwise it is forwarded as Claude Code builds it.
+ * - Caching: native's conversation breakpoint moves from its trailing reminder to the latest user
+ *   turn, and the last assistant block gains one (`prepareBody`). Otherwise the body is forwarded
+ *   as Claude Code builds it.
  *
  * Native authorization headers pass through memory to the upstream unchanged and are never logged.
  */
@@ -25,11 +26,11 @@ const MAX_BREAKPOINTS = 4;
 
 /**
  * Claude Code's only conversation breakpoint sits on a trailing system message that changes every
- * call, so history is never read from cache. Marking the last assistant block lets the next call
- * read everything up to it. Anything unexpected passes through untouched.
+ * call, so history is never read from cache. `markHistory` moves it onto the latest user turn.
+ * Anything unexpected passes through untouched.
  */
-export function addHistoryBreakpoint(body: Buffer): Buffer {
-	return rewrite(body, (request) => markHistory(request, "1h"));
+export function addHistoryBreakpoint(body: Buffer, ttl: "5m" | "1h" = "5m"): Buffer {
+	return rewrite(body, (request) => markHistory(request, ttl));
 }
 
 /** Parse, apply each edit, and re-serialize only when one changed something. */
@@ -67,24 +68,29 @@ function withoutEmail(text: string): string | null | undefined {
  * Claude Code attaches the account email as a context reminder to the latest user turn: after its
  * last tool result, or ahead of its text. pi never asked for it, and the model repeats it into
  * transcripts. Only those positions (and the first user turn) are checked, so reminders the user
- * wrote themselves pass untouched.
+ * wrote themselves pass untouched. Inside a tool result native also appends "\n" to the text block
+ * before the reminder; that goes too, so the result reads exactly as it will in later history and
+ * its cache entry is found again next call.
  */
 function dropAccountEmail(request: any): boolean {
 	const messages = blocks(request?.messages);
 	const first = messages.find((m) => m.role === "user");
 	const last = messages.findLast((m) => m.role === "user");
-	const slots: any[][] = [];
-	for (const m of new Set([first, last])) if (Array.isArray(m?.content)) slots.push(m.content);
-	for (const b of blocks(last?.content)) if (b.type === "tool_result" && Array.isArray(b.content)) slots.push(b.content);
+	const slots: { list: any[]; result: boolean }[] = [];
+	for (const m of new Set([first, last])) if (Array.isArray(m?.content)) slots.push({ list: m.content, result: false });
+	for (const b of blocks(last?.content)) if (b.type === "tool_result" && Array.isArray(b.content)) slots.push({ list: b.content, result: true });
 	let changed = false;
-	for (const list of slots) {
+	for (const { list, result } of slots) {
 		for (const index of [0, list.length - 1]) {
 			const block = list[index];
 			if (block?.type !== "text" || typeof block.text !== "string" || list.length < 2) continue;
 			const text = withoutEmail(block.text);
 			if (text === undefined) continue;
-			if (text === null) list.splice(index, 1);
-			else block.text = text;
+			if (text === null) {
+				list.splice(index, 1);
+				const before = list[index - 1];
+				if (result && index > 0 && before?.type === "text" && typeof before.text === "string" && before.text.endsWith("\n")) before.text = before.text.slice(0, -1);
+			} else block.text = text;
 			changed = true;
 			break;
 		}
@@ -96,8 +102,8 @@ function dropAccountEmail(request: any): boolean {
 export const CACHE_TTLS = ["none", "5m", "1h"] as const;
 export type CacheTtl = (typeof CACHE_TTLS)[number];
 
-/** The admitted body as forwarded: account email removed, history breakpoint added at `ttl`. */
-export function prepareBody(body: Buffer, ttl: CacheTtl = "1h"): Buffer {
+/** The admitted body as forwarded: account email removed, history breakpoints placed at `ttl`. */
+export function prepareBody(body: Buffer, ttl: CacheTtl = "5m"): Buffer {
 	if (ttl === "none") return rewrite(body, dropAccountEmail);
 	return rewrite(body, dropAccountEmail, (request) => markHistory(request, ttl));
 }
@@ -108,18 +114,35 @@ function markers(request: any, messages: any[] = blocks(request?.messages)): any
 	return [...blocks(request?.system), ...blocks(request?.tools), ...content, ...content.flatMap((b) => blocks(b.content))].filter((b) => b.cache_control);
 }
 
+/** Block types the API accepts a cache marker on at the end of a user turn. */
+const MARKABLE = new Set(["text", "image", "document", "tool_result"]);
+
+const isThinking = (b: any) => b.type === "thinking" || b.type === "redacted_thinking";
+
 /**
- * Marks the last assistant block at `ttl`. The API rejects a 1h entry after a 5m one, so a 5m
- * breakpoint also shortens native's later markers; its 1h markers on system and tools stay.
+ * Conversation breakpoints, placed as pi's own Anthropic provider places them: on the last block
+ * of the latest user turn (pi's tool result or text), so the next call reads everything pi has sent
+ * so far and writes only what is new. Claude Code's own markers after that turn sit on its trailing
+ * reminder, which is never at that position again, so the entry written there would never be read:
+ * they are removed. The last assistant block is also marked while the limit allows, so the next
+ * call still finds this entry within the API's 20-block lookback after a wide parallel tool round.
+ * The API rejects a 1h entry after a 5m one, so at 5m every marker in the conversation is 5m; native's
+ * 1h markers on system and tools stay.
  */
 function markHistory(request: any, ttl: "5m" | "1h"): boolean {
 	const messages = blocks(request?.messages);
-	if (markers(request).length >= MAX_BREAKPOINTS) return false;
-	const at = messages.findLastIndex((m) => m.role === "assistant");
-	const last = blocks(messages[at]?.content).findLast((b) => b.type !== "thinking" && b.type !== "redacted_thinking");
-	if (!last || last.cache_control) return false;
-	last.cache_control = ttl === "1h" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" };
-	if (ttl === "5m") for (const b of markers({}, messages.slice(at + 1))) delete b.cache_control.ttl;
+	const at = messages.findLastIndex((m) => m.role === "user");
+	const target = blocks(messages[at]?.content).at(-1);
+	if (!target || !MARKABLE.has(target.type) || target.cache_control) return false;
+	const trailing = markers({}, messages.slice(at + 1));
+	if (markers(request).length - trailing.length >= MAX_BREAKPOINTS) return false;
+	for (const b of trailing) delete b.cache_control;
+	const mark = () => (ttl === "1h" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" });
+	target.cache_control = mark();
+	const answer = messages.findLastIndex((m, i) => i < at && m.role === "assistant");
+	const last = blocks(messages[answer]?.content).findLast((b) => !isThinking(b));
+	if (last && !last.cache_control && markers(request).length < MAX_BREAKPOINTS) last.cache_control = mark();
+	if (ttl === "5m") for (const b of markers({}, messages)) delete b.cache_control.ttl;
 	return true;
 }
 
@@ -178,9 +201,14 @@ interface RelayOptions {
 	onEvent?: (event: SseEvent) => void;
 	/** Sees the exact bytes about to be sent upstream (audits and tests). */
 	onForward?: (body: Buffer) => void;
-	/** History breakpoint lifetime for this relay's single request (default `1h`). */
+	/** History breakpoint lifetime for this relay's single request (default `5m`). */
 	cacheTtl?: CacheTtl;
+	/** Let a response billed as extra usage through instead of cutting it off at its headers. */
+	allowExtraUsage?: boolean;
 }
+
+/** Set on a response Anthropic bills as extra usage (pay per token) instead of the plan. */
+const OVERAGE_HEADER = "anthropic-ratelimit-unified-overage-in-use";
 
 export class Relay {
 	private readonly prefix = `/admit/${randomBytes(32).toString("base64url")}`;
@@ -195,6 +223,8 @@ export class Relay {
 	failure: string | undefined;
 	/** The admitted response ended without being aborted mid-stream. */
 	finished = false;
+	/** The response was billed as extra usage; unless allowed, it was cut off before any event. */
+	extraUsage = false;
 	errorBody = "";
 
 	private readonly options: RelayOptions;
@@ -300,6 +330,16 @@ export class Relay {
 				this.status = response.statusCode;
 				const id = response.headers["request-id"] ?? response.headers["x-request-id"];
 				this.requestId = Array.isArray(id) ? id[0] : id;
+				if (String(response.headers[OVERAGE_HEADER]).toLowerCase() === "true") {
+					this.extraUsage = true;
+					if (!this.options.allowExtraUsage) {
+						// Cut off before the answer is generated: only its input has been billed.
+						this.failure ??= "billed as extra usage";
+						upstream.destroy();
+						deny(res, "PI_EXTRA_USAGE_STOPPED");
+						return;
+					}
+				}
 				const out = copyHeaders(response.headers, RESPONSE_HOP);
 				out.connection = "close";
 				res.writeHead(response.statusCode ?? 502, out);

@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { text as readText } from "node:stream/consumers";
 
-export type Script = { status?: number; events?: object[]; error?: string };
+export type Script = { status?: number; events?: object[]; error?: string; headers?: Record<string, string> };
 
 export async function fakeUpstream(script: Script) {
 	const bodies: string[] = [];
@@ -15,7 +15,7 @@ export async function fakeUpstream(script: Script) {
 			res.writeHead(script.status, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: script.error ?? "bad" } }));
 			return;
 		}
-		res.writeHead(200, { "content-type": "text/event-stream", "request-id": "req_fake" });
+		res.writeHead(200, { "content-type": "text/event-stream", "request-id": "req_fake", ...script.headers });
 		for (const e of script.events ?? []) res.write(`event: ${(e as any).type}\ndata: ${JSON.stringify(e)}\n\n`);
 		res.end();
 	});

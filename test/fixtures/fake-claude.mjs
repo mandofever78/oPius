@@ -8,7 +8,7 @@ import { createInterface } from "node:readline";
 const log = (row) => process.env.FAKE_CLAUDE_LOG && appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify(row) + "\n");
 const argv = process.argv.slice(2);
 const out = (row) => process.stdout.write(JSON.stringify(row) + "\n");
-log({ argv, cwd: process.cwd(), env: { base: process.env.ANTHROPIC_BASE_URL, key: process.env.ANTHROPIC_API_KEY ?? null } });
+log({ argv, cwd: process.cwd(), env: { base: process.env.ANTHROPIC_BASE_URL, key: process.env.ANTHROPIC_API_KEY ?? null, entrypoint: process.env.CLAUDE_CODE_ENTRYPOINT ?? null } });
 
 if (argv[0] === "auth") {
 	out({ loggedIn: true, subscriptionType: "pro" });
@@ -25,7 +25,10 @@ for await (const line of rl) {
 		out({ type: "control_response", response: { subtype: "success", request_id: frame.request_id, response: { models: [] } } });
 		continue;
 	}
-	messages.push(frame.message);
+	// Native reads an assistant frame's model tag and keeps signed thinking only when it is set; it is not sent upstream.
+	const { model, ...message } = frame.message;
+	if (frame.type === "assistant") log({ frameModel: model ?? null });
+	messages.push(message);
 	if (frame.shouldQuery === false) out({ type: "result", subtype: "success", num_turns: 0, is_error: false });
 }
 // Native attaches the account email as a context reminder on the latest user turn: after its last tool result, else before its text.

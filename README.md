@@ -6,7 +6,7 @@
 
 Pi + Claude Pro/Max Subscriptions on the official Claude Code CLI. Pi keeps its own agent loop, tools, approvals, and compaction.
 
-[![CI](https://github.com/mandofever78/oPius/actions/workflows/ci.yml/badge.svg)](https://github.com/mandofever78/oPius/actions/workflows/ci.yml) [![npm](https://img.shields.io/npm/v/opius)](https://www.npmjs.com/package/opius) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![pi](https://img.shields.io/badge/pi-%E2%89%A5%200.87.1-8A2BE2)](https://github.com/earendil-works/pi) [![Claude Code](https://img.shields.io/badge/Claude%20Code-2.1.280-D97757)](https://www.npmjs.com/package/@anthropic-ai/claude-code) [![Node](https://img.shields.io/badge/node-%E2%89%A5%2022.19-339933)](https://nodejs.org)
+[![CI](https://github.com/mandofever78/oPius/actions/workflows/ci.yml/badge.svg)](https://github.com/mandofever78/oPius/actions/workflows/ci.yml) [![npm](https://img.shields.io/npm/v/opius)](https://www.npmjs.com/package/opius) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![pi](https://img.shields.io/badge/pi-%E2%89%A5%201.8.0-8A2BE2)](https://github.com/earendil-works/pi) [![Claude Code](https://img.shields.io/badge/Claude%20Code-2.1.340-D97757)](https://www.npmjs.com/package/@anthropic-ai/claude-code) [![Node](https://img.shields.io/badge/node-%E2%89%A5%2022.19-339933)](https://nodejs.org)
 
 </div>
 
@@ -17,7 +17,9 @@ Pi + Claude Pro/Max Subscriptions on the official Claude Code CLI. Pi keeps its 
 
 - **Works with Claude Pro/Max Subscriptions. No extra usage billing required on Opus, Sonnet or Haiku.** It has no credentials of its own: it uses whatever login Claude Code already has and never reads, copies or prints Claude Code's credential files.
 - **One pi call, one upstream request.** A single-use loopback relay forwards exactly one Messages request per call and refuses native retries.
-- **Requests are barely touched.** The relay removes Claude Code's account-email reminder and adds one cache breakpoint to the conversation history (with `5m` retention it also shortens Claude Code's own markers after that breakpoint); otherwise bodies are forwarded as the CLI builds them, and Claude Code's identity headers are unchanged.
+- **Requests are barely touched.** The relay removes Claude Code's account-email reminder and places the conversation's cache breakpoints where pi's own Anthropic provider puts them (see [Caching and metering](#caching-and-metering)); otherwise bodies are forwarded as the CLI builds them.
+- **Labelled as pi.** Claude Code is started with `CLAUDE_CODE_ENTRYPOINT=pi-agent`, so its requests carry that label instead of Claude Code's `sdk-cli`. If you already set your own label it is kept; an inherited `sdk-*` label is replaced. Claude Code's other identity headers are unchanged.
+- **Stops before extra-usage billing.** A request Anthropic bills as extra usage, or refuses as a third-party app, ends the turn with a plain error instead of spending on your account. See [Extra usage](#extra-usage).
 - **Real streaming.** Text, thinking and tool-call deltas come straight from the upstream SSE stream.
 - **Subscription-safe environment.** API keys and backend overrides that would silently switch Claude Code to API billing are removed from its environment.
 
@@ -42,8 +44,8 @@ Opus 5.5 is the extension's default model. It is the provider's first model, so 
 
 | | Version | Notes |
 | --- | --- | --- |
-| [pi](https://github.com/earendil-works/pi) | 0.87.1+ | Check with `pi --version` |
-| [Claude Code](https://www.npmjs.com/package/@anthropic-ai/claude-code) | 2.1.280 (qualified) | Must be signed in to a **Pro or Max** plan |
+| [pi](https://github.com/earendil-works/pi) | 1.8.0+ | Check with `pi --version` |
+| [Claude Code](https://www.npmjs.com/package/@anthropic-ai/claude-code) | 2.1.340 (qualified) | Must be signed in to a **Pro or Max** plan |
 | Node.js | 22.19+ | Only needed to run this repo's tests |
 | OS | Linux, macOS | On Windows, use WSL (see [Limitations](#limitations)) |
 
@@ -121,6 +123,7 @@ pi --list-models claude-subscription
 | Model | Context | Thinking "off" |
 | --- | :---: | :---: |
 | `claude-opus-5-5` (default) | 1M | always thinks |
+| `claude-sonnet-5-5` | 1M | always thinks |
 | `claude-sonnet-5` | 1M | ✓ |
 | `claude-opus-5` | 1M | always thinks |
 | `claude-opus-4-8` | 1M | ✓ |
@@ -133,6 +136,14 @@ pi's thinking levels map to adaptive thinking with a matching effort (`low` to `
 ### Cost display
 
 pi shows usage priced at Anthropic's **list prices**. This is an equivalent value, not an actual charge: what applies is your plan's usage limits and any extra-usage settings on claude.ai. If you don't want overage billing, turn off extra usage on your account.
+
+### Extra usage
+
+When your plan's limit is used up and extra usage is turned on at claude.ai, Anthropic bills further requests per token. The relay sees this on the response headers (`anthropic-ratelimit-unified-overage-in-use: true`, the same signal behind Claude Code's `rate_limit_event`) and closes the response before the answer is generated, so only that request's input is billed. pi then shows:
+
+> Stopped: Anthropic billed this request as extra usage (charged per token), not to your Claude plan. Nothing more will be spent on it. To let requests continue on extra usage, set CLAUDE_SUBSCRIPTION_ALLOW_EXTRA_USAGE=1.
+
+A request Anthropic refuses as a third-party app is reported the same plain way, with Anthropic's own message attached. Set `CLAUDE_SUBSCRIPTION_ALLOW_EXTRA_USAGE=1` to keep working on extra usage.
 
 ## How it works
 
@@ -150,7 +161,7 @@ sequenceDiagram
     ext->>cc: spawn in a stable private working directory, own process group
     ext->>cc: replay history as stream-json frames
     cc->>relay: POST /v1/messages
-    relay->>api: forward (account email removed, history cache breakpoint added, headers unchanged)
+    relay->>api: forward (account email removed, history cache breakpoints placed, headers unchanged)
     api-->>relay: SSE stream
     relay-->>ext: events stream to pi as they arrive
     relay-->>cc: same stream
@@ -162,7 +173,8 @@ sequenceDiagram
 - Claude Code runs in a stable per-user private working directory (`$XDG_CACHE_HOME/pi-claude-subscription/cwd`, default `~/.cache/…`), since it echoes that path into every request and a changing path would defeat prompt caching. The system prompt, settings and relay URL go in a private temp dir per call.
 - Claude Code runs with its own tools, skills, slash commands, settings and session persistence turned off, `--max-turns 1`, and native retries and auto-compaction disabled. pi owns all of those.
 - pi's tools are listed to Claude Code through an inert MCP endpoint (`mcp__pi__<tool>`). Calls to that endpoint are always denied; only pi executes tools.
-- Earlier history is replayed with `shouldQuery: false`. Assistant turns from the same model keep their signed thinking. Turns from other providers are converted to plain text and tool calls.
+- Earlier history is replayed with `shouldQuery: false`. Assistant turns from the same model are tagged with the model id that produced them, so Claude Code keeps their signed thinking in the request. Turns from other providers are converted to plain text and tool calls.
+- Every `claude` process the extension starts (turns, model discovery, `auth status`) gets `CLAUDE_CODE_ENTRYPOINT=pi-agent` unless you set a label of your own that does not start with `sdk-`.
 - Pressing Esc in pi kills the whole Claude Code process group and closes the upstream connection.
 
 ## Security
@@ -189,7 +201,9 @@ Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 | `CLAUDE_SUBSCRIPTION_COMMAND` | Path or name of the `claude` executable (default: `claude` on `PATH`) |
 | `CLAUDE_SUBSCRIPTION_CONFIG_DIR` | Claude Code config directory used only by this extension |
 | `CLAUDE_CODE_OAUTH_TOKEN` | Long-lived subscription token from `claude setup-token` |
-| `CLAUDE_SUBSCRIPTION_CACHE_TTL` | History cache breakpoint lifetime: `none`, `5m` or `1h` (default `1h`) |
+| `CLAUDE_SUBSCRIPTION_CACHE_TTL` | History cache breakpoint lifetime: `none`, `5m` or `1h` (default `5m`) |
+| `CLAUDE_SUBSCRIPTION_ALLOW_EXTRA_USAGE` | Set to `1` to let requests billed as extra usage continue (default: they are stopped) |
+| `CLAUDE_CODE_ENTRYPOINT` | Request label Claude Code sends (default `pi-agent`; an `sdk-*` value is replaced, any other value is kept) |
 | `CLAUDE_SUBSCRIPTION_AUDIT_DIR` | Debug only: save each outbound request body |
 | `CLAUDE_SUBSCRIPTION_UPSTREAM` | Tests only: loopback HTTP fixture instead of `api.anthropic.com` |
 
@@ -201,7 +215,8 @@ For hosts that call `streamSimple` directly. Import `streamClaudeCode` and `keep
 
 | Control | Behaviour |
 | --- | --- |
-| `cacheRetention` option | Per call: `none` adds no history breakpoint, `short` uses the API's 5-minute default, `long` uses 1 h. Overrides `CLAUDE_SUBSCRIPTION_CACHE_TTL`. With `5m`, Claude Code's own 1 h markers after the history breakpoint drop to 5 min, since the API rejects a 1 h entry after a 5 min one; its markers on the system prompt and tools keep 1 h. |
+| History breakpoints | Claude Code puts its only conversation marker on a reminder at the end of the request that changes every call, so that entry is never read again and each tool result would be written to cache twice. The relay moves the marker to the last block of the latest user turn (pi's tool result or message), as pi's own Anthropic provider does, and also marks the last assistant block while the API's four-marker limit allows. Each tool result is written to cache once and read on the next call. |
+| `cacheRetention` option | Per call: `none` adds no history breakpoint, `short` (the default) uses the API's 5-minute lifetime, `long` uses 1 h at twice the write price of 5 min. Overrides `CLAUDE_SUBSCRIPTION_CACHE_TTL`. With `5m`, every marker in the conversation is 5 min, since the API rejects a 1 h entry after a 5 min one; Claude Code's markers on the system prompt and tools keep 1 h. |
 | `keepWarm(model, context, options)` | Sends the next call's cached prefix with `max_tokens: 1` and resolves to the short answer; its `usage` is the cost. Pass the same options as the next real call (thinking, tools, `cacheRetention`). Mostly cache read; a transcript ending in an assistant turn also writes that turn once. With fixed-budget thinking (Haiku 4.5 with `reasoning` set) the cap is the budget + 1, so a ping can spend the whole thinking budget in output; dropping thinking would change the cache key instead. oPius runs no timers: schedule it yourself inside the TTL. |
 | `onPayload` option | Called twice: first with the generation fields (may replace them, as before), then with the request exactly as forwarded upstream. The second call is read-only: a returned replacement is ignored. An error thrown by the first call fails the request, as before; errors from the second are swallowed. |
 
@@ -213,7 +228,9 @@ For hosts that call `streamSimple` directly. Import `streamClaudeCode` and `keep
 | `Not logged in`, `401`, or `Native made no upstream request` | Run `claude auth login --claudeai`, then `/claude-subscription` |
 | `… requires usage credits` | Plan rule (e.g. Fable 5.1 on Pro). Pick another model or enable usage credits |
 | `prompt is too long …` | The API's own context-overflow error. pi compacts the conversation and retries |
-| `Native history replay not supported` | A Claude Code update changed the replay protocol. Pin 2.1.280 and open an issue |
+| `Native history replay not supported` | A Claude Code update changed the replay protocol. Pin 2.1.340 and open an issue |
+| `Stopped: Anthropic billed this request as extra usage …` | Your plan's limit is used up and extra usage is on. Wait for the limit to reset, or set `CLAUDE_SUBSCRIPTION_ALLOW_EXTRA_USAGE=1` |
+| `Stopped: Anthropic classed this request as a third-party app …` | Anthropic's own wording follows the message. Open an issue with it |
 
 ## Limitations
 
@@ -221,7 +238,7 @@ For hosts that call `streamSimple` directly. Import `streamClaudeCode` and `keep
 - **Native Windows is not supported.** Node cannot launch the npm `claude.cmd` shim without a shell. Use WSL, or point `CLAUDE_SUBSCRIPTION_COMMAND` at a native `claude.exe`.
 - Assistant prefill is not supported.
 - Tool names must match `[A-Za-z0-9_-]{1,50}`.
-- Caching: the first call after start and the latest tool result are written to cache once; history up to the previous assistant turn is read from cache. See [Caching and metering](#caching-and-metering).
+- Caching: each call writes only what is new since the last one (the latest answer and tool result or message) and reads the rest from cache, within the TTL. See [Caching and metering](#caching-and-metering).
 - Claude Code adds its own context to each request (its SDK preamble, environment details, and account reminders that include your email address).
 
 ## Development

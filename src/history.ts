@@ -4,7 +4,8 @@
  *
  * Every historical user frame is replayed with `shouldQuery: false`; only the final user or
  * tool-result frame queries. Assistant turns this provider produced for the same model keep
- * their signed thinking; foreign or edited turns replay as plain text and tool-use blocks.
+ * their signed thinking and carry the real model id, without which Claude Code drops that
+ * thinking from the request; foreign or edited turns replay as plain text and tool-use blocks.
  */
 import {
 	type Api,
@@ -29,7 +30,8 @@ export const PREFIX = `mcp__${SERVER}__`;
 type Block = Record<string, any>;
 interface Frame {
 	type: "user" | "assistant";
-	message: { role: "user" | "assistant"; content: Block[] };
+	/** `model` tags an assistant turn with the id that produced it; native strips thinking from untagged turns. */
+	message: { role: "user" | "assistant"; content: Block[]; model?: string };
 	shouldQuery?: false;
 }
 
@@ -87,8 +89,10 @@ function normalizeId(id: string, seen: Map<string, string>): string {
 	return mapped;
 }
 
+const sameModel = (msg: AssistantMessage, model: Model<Api>) => msg.provider === model.provider && msg.api === model.api && msg.model === model.id;
+
 function assistantBlocks(msg: AssistantMessage, model: Model<Api>, ids: Map<string, string>): Block[] {
-	const same = msg.provider === model.provider && msg.api === model.api && msg.model === model.id;
+	const same = sameModel(msg, model);
 	const blocks: Block[] = [];
 	for (const block of msg.content) {
 		if (block.type === "text") {
@@ -148,11 +152,11 @@ export function prepare(model: Model<Api>, context: TranscriptContext, options: 
 	const frames: Frame[] = [];
 	const ids = new Map<string, string>();
 	const pendingCalls = new Set<string>();
-	const push = (role: "user" | "assistant", blocks: Block[]) => {
+	const push = (role: "user" | "assistant", blocks: Block[], tag?: string) => {
 		if (!blocks.length) return;
 		const last = frames.at(-1);
 		if (role === "user" && last?.type === "user") last.message.content.push(...blocks);
-		else frames.push({ type: role, message: { role, content: blocks } });
+		else frames.push({ type: role, message: { role, content: blocks, ...(tag && { model: tag }) } });
 	};
 	const closeOrphans = () => {
 		// A tool_use without a result is invalid upstream; pi aborts can leave one behind.
@@ -170,7 +174,7 @@ export function prepare(model: Model<Api>, context: TranscriptContext, options: 
 			if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
 			const blocks = assistantBlocks(msg, model, ids);
 			for (const b of blocks) if (b.type === "tool_use") pendingCalls.add(b.id);
-			push("assistant", blocks);
+			push("assistant", blocks, sameModel(msg, model) ? (msg.responseModel ?? route(msg.model)?.id ?? msg.model) : undefined);
 		} else if (msg.role === "toolResult") {
 			const id = ids.get(msg.toolCallId) ?? msg.toolCallId;
 			if (!pendingCalls.delete(id)) continue; // result for a dropped (errored) assistant turn

@@ -29,6 +29,7 @@ interface Route {
 /** Order is the provider's model order: pi lists and falls back to the first entry, so Opus 5.5 leads. */
 export const ROUTES: readonly Route[] = [
 	{ id: "claude-opus-5-5", name: "Opus 5.5", contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 }, adaptive: true, alwaysThinks: true },
+	{ id: "claude-sonnet-5-5", name: "Sonnet 5.5", contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 }, adaptive: true, alwaysThinks: true },
 	{ id: "claude-sonnet-5", name: "Sonnet 5", contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 }, adaptive: true, alwaysThinks: false },
 	{ id: "claude-opus-5", name: "Opus 5", contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 }, adaptive: true, alwaysThinks: true },
 	{ id: "claude-opus-4-8", name: "Opus 4.8", contextWindow: 1_000_000, maxTokens: 128_000, cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 }, adaptive: true, alwaysThinks: false },
