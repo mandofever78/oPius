@@ -127,9 +127,10 @@ const isThinking = (b: any) => b.type === "thinking" || b.type === "redacted_thi
  * they are removed. The last assistant block is also marked while the limit allows, so the next
  * call still finds this entry within the API's 20-block lookback after a wide parallel tool round.
  * The API rejects a 1h entry after a 5m one, so at 5m every marker in the conversation is 5m; native's
- * 1h markers on system and tools stay.
+ * 1h markers on system and tools stay. A 1h request falls back to 5m when any marker kept ahead of
+ * the new ones is not 1h.
  */
-function markHistory(request: any, ttl: "5m" | "1h"): boolean {
+function markHistory(request: any, requested: "5m" | "1h"): boolean {
 	const messages = blocks(request?.messages);
 	const at = messages.findLastIndex((m) => m.role === "user");
 	const target = blocks(messages[at]?.content).at(-1);
@@ -137,6 +138,7 @@ function markHistory(request: any, ttl: "5m" | "1h"): boolean {
 	const trailing = markers({}, messages.slice(at + 1));
 	if (markers(request).length - trailing.length >= MAX_BREAKPOINTS) return false;
 	for (const b of trailing) delete b.cache_control;
+	const ttl = requested === "1h" && markers(request).some((b) => b.cache_control.ttl !== "1h") ? "5m" : requested;
 	const mark = () => (ttl === "1h" ? { type: "ephemeral", ttl: "1h" } : { type: "ephemeral" });
 	target.cache_control = mark();
 	const answer = messages.findLastIndex((m, i) => i < at && m.role === "assistant");
@@ -330,7 +332,8 @@ export class Relay {
 				this.status = response.statusCode;
 				const id = response.headers["request-id"] ?? response.headers["x-request-id"];
 				this.requestId = Array.isArray(id) ? id[0] : id;
-				if (String(response.headers[OVERAGE_HEADER]).toLowerCase() === "true") {
+				// Only an answer is billed; an error keeps its own status and text.
+				if (response.statusCode === 200 && String(response.headers[OVERAGE_HEADER]).toLowerCase() === "true") {
 					this.extraUsage = true;
 					if (!this.options.allowExtraUsage) {
 						// Cut off before the answer is generated: only its input has been billed.

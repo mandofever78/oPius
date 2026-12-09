@@ -19,7 +19,7 @@ Pi + Claude Pro/Max Subscriptions on the official Claude Code CLI. Pi keeps its 
 - **One pi call, one upstream request.** A single-use loopback relay forwards exactly one Messages request per call and refuses native retries.
 - **Requests are barely touched.** The relay removes Claude Code's account-email reminder and places the conversation's cache breakpoints where pi's own Anthropic provider puts them (see [Caching and metering](#caching-and-metering)); otherwise bodies are forwarded as the CLI builds them.
 - **Labelled as pi.** Claude Code is started with `CLAUDE_CODE_ENTRYPOINT=pi-agent`, so its requests carry that label instead of Claude Code's `sdk-cli`. If you already set your own label it is kept; an inherited `sdk-*` label is replaced. Claude Code's other identity headers are unchanged.
-- **Stops before extra-usage billing.** A request Anthropic bills as extra usage, or refuses as a third-party app, ends the turn with a plain error instead of spending on your account. See [Extra usage](#extra-usage).
+- **Stops at the first request billed as extra usage.** That request's input is still charged, and so is each retry, but its answer is cut off and the turn ends with a plain error. A request Anthropic refuses as a third-party app ends the same way. See [Extra usage](#extra-usage).
 - **Real streaming.** Text, thinking and tool-call deltas come straight from the upstream SSE stream.
 - **Subscription-safe environment.** API keys and backend overrides that would silently switch Claude Code to API billing are removed from its environment.
 
@@ -139,11 +139,13 @@ pi shows usage priced at Anthropic's **list prices**. This is an equivalent valu
 
 ### Extra usage
 
-When your plan's limit is used up and extra usage is turned on at claude.ai, Anthropic bills further requests per token. The relay sees this on the response headers (`anthropic-ratelimit-unified-overage-in-use: true`, the same signal behind Claude Code's `rate_limit_event`) and closes the response before the answer is generated, so only that request's input is billed. pi then shows:
+When your plan's limit is used up and extra usage is turned on at claude.ai, Anthropic bills further requests per token. The relay watches a successful response's headers for `anthropic-ratelimit-unified-overage-in-use: true` and closes the response there, so the answer is not streamed. That request's input is still charged, as may be any output generated before Anthropic notices the close, and each retry is charged again. The guard has not yet been seen firing against a real account, so treat it as a backstop, not a substitute for turning extra usage off. pi then shows:
 
 > Stopped: Anthropic billed this request as extra usage (charged per token), not to your Claude plan. Nothing more will be spent on it. To let requests continue on extra usage, set CLAUDE_SUBSCRIPTION_ALLOW_EXTRA_USAGE=1.
 
-A request Anthropic refuses as a third-party app is reported the same plain way, with Anthropic's own message attached. Set `CLAUDE_SUBSCRIPTION_ALLOW_EXTRA_USAGE=1` to keep working on extra usage.
+Set `CLAUDE_SUBSCRIPTION_ALLOW_EXTRA_USAGE=1` to keep working on extra usage.
+
+A request Anthropic refuses as a third-party app is a separate case: Anthropic returns an error, nothing is answered, and pi shows a plain message with Anthropic's own text attached. The opt-in does not lift a refusal.
 
 ## How it works
 

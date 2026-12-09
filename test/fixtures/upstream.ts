@@ -12,7 +12,7 @@ export async function fakeUpstream(script: Script) {
 		bodies.push(await readText(req));
 		paths.push(req.url ?? "");
 		if (script.status && script.status !== 200) {
-			res.writeHead(script.status, { "content-type": "application/json" }).end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: script.error ?? "bad" } }));
+			res.writeHead(script.status, { "content-type": "application/json", ...script.headers }).end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: script.error ?? "bad" } }));
 			return;
 		}
 		res.writeHead(200, { "content-type": "text/event-stream", "request-id": "req_fake", ...script.headers });

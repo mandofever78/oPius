@@ -328,7 +328,8 @@ test("every native child is labelled pi-agent unless the user set their own labe
 		rmSync(log, { force: true });
 		const { message } = await run({ events: textAnswer("ok") }, [user("a")], { env });
 		assert.equal(message.stopReason, "stop", message.errorMessage ?? "");
-		await authStatus({ CLAUDE_SUBSCRIPTION_COMMAND: FAKE, FAKE_CLAUDE_LOG: log, ...env });
+		// The host env carries PATH, so the fake's `#!/usr/bin/env node` finds node wherever it is installed.
+		await authStatus({ ...process.env, CLAUDE_SUBSCRIPTION_COMMAND: FAKE, FAKE_CLAUDE_LOG: log, ...env });
 		return logRows().filter((r) => r.env).map((r) => r.env.entrypoint);
 	};
 	assert.deepEqual(await label({}), ["pi-agent", "pi-agent"], "turn and auth status");
@@ -349,6 +350,8 @@ test("a response billed as extra usage is stopped at its headers unless allowed"
 	assert.deepEqual(allowed.message.content, [{ type: "text", text: "paid" }]);
 	const plan = await run({ events: textAnswer("ok"), headers: { "anthropic-ratelimit-unified-overage-in-use": "false" } }, [user("a")]);
 	assert.equal(plan.message.stopReason, "stop", plan.message.errorMessage ?? "");
+	const refused = await run({ status: 429, error: "rate limited", headers: { "anthropic-ratelimit-unified-overage-in-use": "true" } }, [user("a")]);
+	assert.match(refused.message.errorMessage!, /^rate limited/, "an error response keeps its own text");
 });
 
 test("a third-party refusal says plainly what happened and keeps Anthropic's words", async () => {

@@ -265,3 +265,19 @@ test("native's userEmail context is removed; other context and user-written remi
 	assert.deepEqual(sent.messages[0].content, [userWritten]);
 	assert.deepEqual(sent.messages[2].content[0].content, [{ type: "text", text: "r" }, { type: "text", text: `${CONTEXT_HEAD}# other\nkeep\n\n${CONTEXT_TAIL}` }]);
 });
+
+test("1h falls back to 5m markers when a marker ahead of them is 5m", () => {
+	const request = {
+		system: [{ type: "text", text: "s", cache_control: { type: "ephemeral" } }],
+		messages: [
+			{ role: "user", content: [{ type: "text", text: "a" }] },
+			{ role: "assistant", content: [{ type: "text", text: "b" }] },
+			{ role: "user", content: [{ type: "text", text: "c" }] },
+		],
+	};
+	const sent = breakpoint(request, "1h");
+	assert.deepEqual(sent.messages[2].content[0].cache_control, { type: "ephemeral" }, "never a 1h entry after a 5m one");
+	assert.deepEqual(sent.messages[1].content[0].cache_control, { type: "ephemeral" });
+	const allHour = breakpoint({ ...request, system: [{ type: "text", text: "s", cache_control: EPHEMERAL }] }, "1h");
+	assert.deepEqual(allHour.messages[2].content[0].cache_control, EPHEMERAL, "1h stays 1h behind 1h markers");
+});
