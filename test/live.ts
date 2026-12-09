@@ -9,7 +9,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type AssistantMessage, type Message, normalizeContext, type ToolCall, Type } from "@earendil-works/pi-ai";
+import { type AssistantMessage, type Message, normalizeContext, type ToolCall } from "@earendil-works/pi-ai";
+import { obj, str } from "@earendil-works/pi-schema";
 import { API, BASE_URL, PROVIDER, STATIC_MODELS } from "../src/catalog.ts";
 import { streamClaudeCode } from "../src/stream.ts";
 
@@ -18,7 +19,7 @@ process.env.CLAUDE_SUBSCRIPTION_AUDIT_DIR = audit;
 const id = process.argv[2] ?? "claude-sonnet-5";
 const cfg = STATIC_MODELS.find((m) => m.id === id)!;
 const model = { ...cfg, api: API, provider: PROVIDER, baseUrl: BASE_URL } as any;
-const tools = [{ name: "pi_echo", description: "Echo a message through pi. Always use it when asked to echo.", parameters: Type.Object({ pi_text: Type.String({ description: "text for pi" }) }) }];
+const tools = [{ name: "pi_echo", description: "Echo a message through pi. Always use it when asked to echo.", parameters: obj({ pi_text: str({ description: "text for pi" }) }) }];
 const systemPrompt = "You are pi, a coding agent. The pi harness runs tools for you.";
 
 async function call(messages: Message[], reasoning?: "low") {
@@ -48,6 +49,9 @@ assert.equal(bodies.length, 3, "exactly one upstream request per call");
 assert.ok(bodies.every((b) => b.includes("You are pi")), "system prompt forwarded unchanged");
 // Fails when native rewords its context reminder and the relay's filter stops matching.
 assert.ok(bodies.every((b) => !b.includes("userEmail")), "account email never forwarded");
-const followUp = JSON.parse(bodies[1]).messages.findLast((m: any) => m.role === "assistant");
-assert.ok(followUp.content.at(-1).cache_control, "history breakpoint on the last assistant block");
-console.log(`PASS: 3 calls, 3 upstream requests, no account email, history breakpoint added (audit: ${audit})`);
+const sent = JSON.parse(bodies[1]).messages;
+assert.ok(sent.findLast((m: any) => m.role === "user").content.at(-1).cache_control, "history breakpoint on pi's tool result");
+const followUp = sent.findLast((m: any) => m.role === "assistant");
+if (first.content.some((b) => b.type === "thinking")) assert.ok(followUp.content.some((b: any) => b.type === "thinking" && b.signature), "signed thinking replayed");
+console.log(`thinking in the first answer: ${first.content.some((b) => b.type === "thinking")}; replayed: ${followUp.content.some((b: any) => b.type === "thinking")}`);
+console.log(`PASS: 3 calls, 3 upstream requests, no account email, history breakpoints placed (audit: ${audit})`);

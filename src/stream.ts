@@ -34,11 +34,20 @@ const DEFAULT_IDLE_MS = 180_000;
 
 const RETENTION = new Map<unknown, CacheTtl>([["none", "none"], ["short", "5m"], ["long", "1h"]]);
 
-/** pi's `cacheRetention` per call, else CLAUDE_SUBSCRIPTION_CACHE_TTL, else 1h. Unknown values fall back. */
+/** pi's `cacheRetention` per call, else CLAUDE_SUBSCRIPTION_CACHE_TTL, else 5m. Unknown values fall back. */
 function cacheTtl(options: SimpleStreamOptions, env: Record<string, string | undefined>): CacheTtl {
 	const fromEnv = CACHE_TTLS.find((ttl) => ttl === env.CLAUDE_SUBSCRIPTION_CACHE_TTL);
-	return RETENTION.get(options.cacheRetention) ?? fromEnv ?? "1h";
+	return RETENTION.get(options.cacheRetention) ?? fromEnv ?? "5m";
 }
+
+/** Opt-in that lets requests billed as extra usage continue. */
+export const ALLOW_EXTRA_USAGE = "CLAUDE_SUBSCRIPTION_ALLOW_EXTRA_USAGE";
+
+export const EXTRA_USAGE_STOP = `Stopped: Anthropic billed this request as extra usage (charged per token), not to your Claude plan. Nothing more will be spent on it. To let requests continue on extra usage, set ${ALLOW_EXTRA_USAGE}=1.`;
+
+/** Anthropic's refusal for traffic it classes as a third-party app, which only extra usage may pay for. */
+const THIRD_PARTY = /third[- ]party/i;
+const THIRD_PARTY_STOP = "Stopped: Anthropic classed this request as a third-party app, which is billed as extra usage, not to your Claude plan.";
 
 type Live = (TextContent | ThinkingContent | (ToolCall & { partialJson?: string })) & { index?: number };
 
@@ -275,6 +284,7 @@ async function run(model: Model<Api>, context: TranscriptContext, options: Simpl
 		timeoutMs: idleMs,
 		tools: prepared.manifest,
 		cacheTtl: cacheTtl(options, env),
+		allowExtraUsage: env[ALLOW_EXTRA_USAGE] === "1",
 		onForward: (body) => {
 			// Metering: the body exactly as forwarded. Read-only; a returned replacement is ignored.
 			if (options.onPayload) meterPayload(options, model, () => JSON.parse(body.toString("utf8")));
@@ -422,8 +432,10 @@ async function run(model: Model<Api>, context: TranscriptContext, options: Simpl
 			throw new Error(`Native made no upstream request (exit ${code})${detail(nativeError || undefined)}`);
 		}
 		await options.onResponse?.({ status: relay.status ?? 0, headers: relay.requestId ? { "request-id": relay.requestId } : {} }, model);
+		if (relay.extraUsage && env[ALLOW_EXTRA_USAGE] !== "1") throw new Error(EXTRA_USAGE_STOP);
 		if (relay.status !== 200 || !relay.finished || !builder.complete || builder.streamError) {
 			const upstream = relay.errorText() || builder.streamError;
+			if (upstream && THIRD_PARTY.test(upstream)) throw new Error(`${THIRD_PARTY_STOP} Anthropic said: ${upstream}`);
 			const first = `status ${relay.status ?? "none"}, ${builder.complete ? "complete" : "incomplete"}${relay.failure ? `, relay: ${relay.failure}` : ""}, native retries denied: ${relay.denied}`;
 			// Keep the upstream text verbatim: pi recognizes context overflow from it.
 			throw new Error(upstream ? `${upstream} (${first})` : `Incomplete upstream response (${first})${detail(nativeError ?? "")}`);

@@ -3,18 +3,22 @@ import { readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, test } from "node:test";
-import { type AssistantMessage, type Message, normalizeContext, Type } from "@earendil-works/pi-ai";
+import { type AssistantMessage, type Message, normalizeContext } from "@earendil-works/pi-ai";
+import { map, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { API, BASE_URL, PROVIDER, STATIC_MODELS } from "../src/catalog.ts";
-import { keepWarm, streamClaudeCode } from "../src/stream.ts";
+import { childEnv, authStatus } from "../src/native.ts";
+import { ALLOW_EXTRA_USAGE, EXTRA_USAGE_STOP, keepWarm, streamClaudeCode } from "../src/stream.ts";
 import { fakeUpstream, type Script, textAnswer, toolAnswer } from "./fixtures/upstream.ts";
 
 const FAKE = new URL("./fixtures/fake-claude.mjs", import.meta.url).pathname;
 const model = { ...STATIC_MODELS.find((m) => m.id === "claude-sonnet-5")!, api: API, provider: PROVIDER, baseUrl: BASE_URL } as any;
-const tools = [{ name: "pi_echo", description: "Echo through pi", parameters: Type.Object({ pi_text: Type.String() }) }];
+const tools = [{ name: "pi_echo", description: "Echo through pi", parameters: obj({ pi_text: str() }) }];
 const log = join(tmpdir(), `fake-claude-${process.pid}.log`);
 // Native's stable working directory lives here instead of the real ~/.cache.
 const cache = join(tmpdir(), `claude-sub-cache-${process.pid}`);
 process.env.XDG_CACHE_HOME = cache;
+// Tests run from inside Claude Code inherit its own label; the label test sets its own.
+delete process.env.CLAUDE_CODE_ENTRYPOINT;
 const temps: string[] = [];
 afterEach(() => {
 	for (const path of [log, cache, ...temps.splice(0)]) rmSync(path, { recursive: true, force: true });
@@ -93,7 +97,9 @@ test("replay: history frames acknowledged, same-model signature replayed, tool r
 	assert.equal(sent.messages[1].content[1].name, "mcp__pi__pi_echo");
 	assert.deepEqual(sent.messages[1].content[1].input, { pi_text: "hi" });
 	assert.equal(sent.messages[2].content[0].content[0].text, "done by pi");
-	assert.deepEqual(sent.messages[1].content[1].cache_control, { type: "ephemeral", ttl: "1h" }, "history breakpoint on the last assistant block");
+	assert.deepEqual(sent.messages[2].content[0].cache_control, { type: "ephemeral" }, "history breakpoint on pi's tool result");
+	assert.deepEqual(sent.messages[1].content[1].cache_control, { type: "ephemeral" }, "and on the last assistant block");
+	assert.deepEqual(logRows().filter((r) => "frameModel" in r).map((r) => r.frameModel), ["claude-sonnet-5"], "the replayed answer carries its model, so native keeps its thinking");
 	assert.deepEqual(sent.thinking, { type: "adaptive", display: "summarized" });
 	assert.deepEqual(sent.output_config, { effort: "high" });
 });
@@ -152,8 +158,8 @@ test("haiku gets a thinking budget instead of adaptive effort", async () => {
 
 test("tools asking for constrained sampling get strict schemas; unsupported ones fall back", async () => {
 	const constrained = [
-		{ name: "bash", description: "Run", parameters: Type.Object({ command: Type.String(), timeout: Type.Optional(Type.Number()) }), constrainedSampling: { type: "json_schema", strict: "prefer" } },
-		{ name: "loose", description: "Any", parameters: Type.Object({ data: Type.Record(Type.String(), Type.String()) }), constrainedSampling: { type: "json_schema", strict: "prefer" } },
+		{ name: "bash", description: "Run", parameters: obj({ command: str(), timeout: opt(num()) }), constrainedSampling: { type: "json_schema", strict: "prefer" } },
+		{ name: "loose", description: "Any", parameters: obj({ data: map(str()) }), constrainedSampling: { type: "json_schema", strict: "prefer" } },
 	] as any[];
 	let payload: any;
 	const s = streamClaudeCode(model, normalizeContext({ tools: [...tools, ...constrained], messages: [user("a")] }), { onPayload: (body: any) => { payload = body; }, env: { CLAUDE_SUBSCRIPTION_COMMAND: "/nonexistent/claude" } });
@@ -222,8 +228,8 @@ test("native's account-email reminder never reaches the model", async () => {
 	for (const body of [first.upstream.bodies[0], second.upstream.bodies[0]]) {
 		assert.doesNotMatch(body, /user@example\.com|userEmail/);
 	}
-	assert.deepEqual(JSON.parse(first.upstream.bodies[0]).messages[0].content, [{ type: "text", text: "echo" }]);
-	assert.deepEqual(JSON.parse(second.upstream.bodies[0]).messages[2].content[0].content, [{ type: "text", text: "done by pi" }]);
+	assert.deepEqual(JSON.parse(first.upstream.bodies[0]).messages[0].content, [{ type: "text", text: "echo", cache_control: { type: "ephemeral" } }]);
+	assert.deepEqual(JSON.parse(second.upstream.bodies[0]).messages[2].content[0].content, [{ type: "text", text: "done by pi" }], "the result reads as it will in later history");
 });
 
 test("account-email reminder is removed from a plain follow-up, not only the first turn", async () => {
@@ -232,7 +238,7 @@ test("account-email reminder is removed from a plain follow-up, not only the fir
 	const { upstream } = await run({ events: textAnswer("ok") }, [user("first"), answer, user("second")]);
 	const body = upstream.bodies[0];
 	assert.doesNotMatch(body, /user@example\.com|userEmail/);
-	assert.deepEqual(JSON.parse(body).messages.at(-1).content, [{ type: "text", text: "second" }]);
+	assert.deepEqual(JSON.parse(body).messages.at(-1).content, [{ type: "text", text: "second", cache_control: { type: "ephemeral" } }]);
 });
 
 const zeroUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
@@ -243,22 +249,22 @@ const historyMark = async (options: Record<string, unknown>) => {
 	return JSON.parse(upstream.bodies[0]).messages[1].content[0].cache_control;
 };
 
-test("cacheRetention picks the history breakpoint per call; unset keeps 1h", async () => {
-	assert.deepEqual(await historyMark({}), { type: "ephemeral", ttl: "1h" });
+test("cacheRetention picks the history breakpoint per call; unset is 5m", async () => {
+	assert.deepEqual(await historyMark({}), { type: "ephemeral" });
 	assert.equal(await historyMark({ cacheRetention: "none" }), undefined);
 	assert.deepEqual(await historyMark({ cacheRetention: "short" }), { type: "ephemeral" });
 	assert.deepEqual(await historyMark({ cacheRetention: "long" }), { type: "ephemeral", ttl: "1h" });
 });
 
 test("CLAUDE_SUBSCRIPTION_CACHE_TTL sets the default; cacheRetention still wins", async () => {
-	assert.deepEqual(await historyMark({ env: { CLAUDE_SUBSCRIPTION_CACHE_TTL: "5m" } }), { type: "ephemeral" });
+	assert.deepEqual(await historyMark({ env: { CLAUDE_SUBSCRIPTION_CACHE_TTL: "1h" } }), { type: "ephemeral", ttl: "1h" });
 	assert.equal(await historyMark({ env: { CLAUDE_SUBSCRIPTION_CACHE_TTL: "none" } }), undefined);
 	assert.deepEqual(await historyMark({ cacheRetention: "long", env: { CLAUDE_SUBSCRIPTION_CACHE_TTL: "none" } }), { type: "ephemeral", ttl: "1h" });
 });
 
-test("unknown cacheRetention and env values, prototype keys included, fall back to 1h", async () => {
-	assert.deepEqual(await historyMark({ cacheRetention: "toString" }), { type: "ephemeral", ttl: "1h" });
-	assert.deepEqual(await historyMark({ env: { CLAUDE_SUBSCRIPTION_CACHE_TTL: "constructor" } }), { type: "ephemeral", ttl: "1h" });
+test("unknown cacheRetention and env values, prototype keys included, fall back to 5m", async () => {
+	assert.deepEqual(await historyMark({ cacheRetention: "toString" }), { type: "ephemeral" });
+	assert.deepEqual(await historyMark({ env: { CLAUDE_SUBSCRIPTION_CACHE_TTL: "constructor" } }), { type: "ephemeral" });
 });
 
 test("concurrent calls with different retention do not cross", async () => {
@@ -310,9 +316,48 @@ test("keepWarm re-sends the next call's cached prefix with one output token", as
 		const [ping, real] = [JSON.parse(upstream.bodies[0]), JSON.parse(next.upstream.bodies[0])];
 		assert.equal(ping.max_tokens, 1);
 		assert.deepEqual(ping.messages.slice(0, 2), real.messages.slice(0, 2), "same prefix up to the history breakpoint");
-		assert.deepEqual(ping.messages[1].content[0].cache_control, { type: "ephemeral", ttl: "1h" });
+		assert.deepEqual(ping.messages[1].content[0].cache_control, { type: "ephemeral" });
 		for (const key of ["system", "tools", "thinking", "output_config"]) assert.deepEqual(ping[key], real[key], key);
 	} finally {
 		await upstream.close();
 	}
+});
+
+test("every native child is labelled pi-agent unless the user set their own label", async () => {
+	const label = async (env: Record<string, string>) => {
+		rmSync(log, { force: true });
+		const { message } = await run({ events: textAnswer("ok") }, [user("a")], { env });
+		assert.equal(message.stopReason, "stop", message.errorMessage ?? "");
+		// The host env carries PATH, so the fake's `#!/usr/bin/env node` finds node wherever it is installed.
+		await authStatus({ ...process.env, CLAUDE_SUBSCRIPTION_COMMAND: FAKE, FAKE_CLAUDE_LOG: log, ...env });
+		return logRows().filter((r) => r.env).map((r) => r.env.entrypoint);
+	};
+	assert.deepEqual(await label({}), ["pi-agent", "pi-agent"], "turn and auth status");
+	assert.deepEqual(await label({ CLAUDE_CODE_ENTRYPOINT: "sdk-cli" }), ["pi-agent", "pi-agent"]);
+	assert.deepEqual(await label({ CLAUDE_CODE_ENTRYPOINT: "my-app" }), ["my-app", "my-app"]);
+	assert.equal(childEnv({ CLAUDE_CODE_ENTRYPOINT: "sdk-ts" }, "http://relay").CLAUDE_CODE_ENTRYPOINT, "pi-agent", "discovery uses the same environment");
+});
+
+test("a response billed as extra usage is stopped at its headers unless allowed", async () => {
+	const overage = { events: textAnswer("paid"), headers: { "anthropic-ratelimit-unified-overage-in-use": "true" } };
+	const stopped = await run(overage, [user("a")]);
+	assert.equal(stopped.message.stopReason, "error");
+	assert.equal(stopped.message.errorMessage, EXTRA_USAGE_STOP);
+	assert.equal(stopped.upstream.bodies.length, 1, "native's retry is refused too");
+	assert.ok(!stopped.events.some((e) => e.type === "text_delta"), "nothing of the paid answer reaches pi");
+	const allowed = await run(overage, [user("a")], { env: { [ALLOW_EXTRA_USAGE]: "1" } });
+	assert.equal(allowed.message.stopReason, "stop", allowed.message.errorMessage ?? "");
+	assert.deepEqual(allowed.message.content, [{ type: "text", text: "paid" }]);
+	const plan = await run({ events: textAnswer("ok"), headers: { "anthropic-ratelimit-unified-overage-in-use": "false" } }, [user("a")]);
+	assert.equal(plan.message.stopReason, "stop", plan.message.errorMessage ?? "");
+	const refused = await run({ status: 429, error: "rate limited", headers: { "anthropic-ratelimit-unified-overage-in-use": "true" } }, [user("a")]);
+	assert.match(refused.message.errorMessage!, /^rate limited/, "an error response keeps its own text");
+});
+
+test("a third-party refusal says plainly what happened and keeps Anthropic's words", async () => {
+	const text = "Third-party apps now draw from your extra usage, not your plan limits.";
+	const { message } = await run({ status: 400, error: text }, [user("a")]);
+	assert.equal(message.stopReason, "error");
+	assert.match(message.errorMessage!, /^Stopped: Anthropic classed this request as a third-party app/);
+	assert.ok(message.errorMessage!.includes(text));
 });

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import { Type } from "@earendil-works/pi-ai";
 import { makeStrictJsonSchema } from "@earendil-works/pi-ai/api/constrained-sampling";
+import { arr, int, lit, map, num, obj, opt, str, union } from "@earendil-works/pi-schema";
 import { strictSchema } from "../src/strict.ts";
 
 const root = new URL("../", import.meta.url);
@@ -17,17 +17,24 @@ test("shipped code imports pi packages only by their root, the only entry pi sup
 
 test("strict schemas match pi-ai's constrained sampling", () => {
 	const schemas = [
-		Type.Object({ command: Type.String(), timeout: Type.Optional(Type.Number()) }),
-		Type.Object({ path: Type.String(), tags: Type.Optional(Type.Array(Type.String())), mode: Type.Optional(Type.Union([Type.Literal("a"), Type.Literal("b")])) }),
-		Type.Object({ nested: Type.Object({ x: Type.Optional(Type.Integer()) }) }),
+		obj({ command: str(), timeout: opt(num()) }),
+		obj({ path: str(), tags: opt(arr(str())), mode: opt(union([lit("a"), lit("b")])) }),
+		obj({ nested: obj({ x: opt(int()) }) }),
+		obj({ mode: { enum: ["a", "b"] } as any, tag: opt({ type: "string", enum: ["x"] } as any) }),
 	];
 	for (const parameters of schemas) {
 		const tool = { name: "t", description: "", parameters, constrainedSampling: { type: "json_schema", strict: "prefer" } } as const;
-		assert.deepEqual(strictSchema(tool as any), makeStrictJsonSchema(parameters));
+		let expected: unknown;
+		try {
+			expected = makeStrictJsonSchema(parameters);
+		} catch {
+			expected = undefined; // pi sends the plain schema; so does "prefer"
+		}
+		assert.deepEqual(strictSchema(tool as any), expected);
 	}
 });
 
 test("require fails loudly when a schema cannot be strict", () => {
-	const parameters = Type.Object({ data: Type.Record(Type.String(), Type.String()) });
+	const parameters = obj({ data: map(str()) });
 	assert.throws(() => strictSchema({ name: "t", description: "", parameters, constrainedSampling: { type: "json_schema", strict: "require" } } as any), /requires JSON-schema constrained sampling/);
 });

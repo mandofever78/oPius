@@ -50,6 +50,18 @@ export function resolveClaude(env: Env): string | undefined {
 	return undefined;
 }
 
+/** The request label every child sends (`cc_entrypoint` and the User-Agent suffix). */
+export const ENTRYPOINT = "pi-agent";
+
+/**
+ * Claude Code labels `claude -p` requests `sdk-cli`, and outside measurements show `sdk-*` labels
+ * draining the 5-hour window faster for the same tokens. An inherited `sdk-*` label (or none) is
+ * replaced with oPius's own; any other inherited label is the user's choice and stays.
+ */
+function entrypoint(inherited: string | undefined): string {
+	return !inherited || inherited.startsWith("sdk-") ? ENTRYPOINT : inherited;
+}
+
 /**
  * The child's environment: pi's own Anthropic credentials and backend overrides are removed
  * rather than refused, since pi users routinely export them for pi's built-in provider.
@@ -61,6 +73,7 @@ export function childEnv(env: Env, baseUrl?: string): Record<string, string> {
 	}
 	if (env.CLAUDE_SUBSCRIPTION_CONFIG_DIR) child.CLAUDE_CONFIG_DIR = env.CLAUDE_SUBSCRIPTION_CONFIG_DIR;
 	if (baseUrl) child.ANTHROPIC_BASE_URL = baseUrl;
+	child.CLAUDE_CODE_ENTRYPOINT = entrypoint(env.CLAUDE_CODE_ENTRYPOINT);
 	Object.assign(child, { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1" });
 	return child;
 }

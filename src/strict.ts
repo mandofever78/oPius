@@ -33,6 +33,7 @@ function allowsNull(schema: unknown): boolean {
 function strictNode(schema: unknown): void {
 	if (!isSchema(schema)) throw new Unsupported("boolean schemas are unsupported");
 	for (const key of UNSUPPORTED_KEYS) if (schema[key] !== undefined) throw new Unsupported(`${key} schemas are unsupported`);
+	if (schema.type === undefined && schema.anyOf === undefined && schema.enum === undefined) throw new Unsupported("schemas without a type are unsupported");
 	if (schema.anyOf !== undefined) {
 		if (!Array.isArray(schema.anyOf) || schema.anyOf.length === 0) throw new Unsupported("anyOf must contain at least one schema");
 		for (const variant of schema.anyOf) {
